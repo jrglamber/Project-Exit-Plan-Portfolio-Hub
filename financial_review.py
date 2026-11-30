@@ -30,8 +30,20 @@ def financial_review_payload(snapshot):
     # accounting must remain unknown, never silently become a zero P&L.
     metals_data = ((sources.get('metals') or {}).get('data') or {})
     metals_accounting = metals_data.get('accounting') or {}
-    producer_lanes = metals_accounting.get('live_lanes') or metals_accounting.get('lanes') or {}
-    producer_verified = metals_accounting.get('reconciled') is True and metals_accounting.get('coverage_verified') is True
+    lane_accounting = metals_accounting.get('live_lane_accounting') or {}
+    lane_source = (
+        lane_accounting if isinstance(lane_accounting.get('live_lanes'), dict)
+        else metals_accounting
+    )
+    producer_lanes = (lane_source.get('live_lanes') or lane_source.get('lanes') or {})
+    producer_verified = (
+        lane_source.get('reconciled') is True and
+        lane_source.get('coverage_verified') is True
+    )
+    xag_short_net_gbp_verified = (
+        lane_source.get('xag_short_net_gbp_verified') is True or
+        metals_accounting.get('xag_short_net_gbp_verified') is True
+    )
     lane_aliases = {
         'xau_long': ('xau_long', 'XAU_LONG', 'XAUUSD_LONG'),
         'xau_short': ('xau_short', 'XAU_SHORT', 'XAUUSD_SHORT'),
@@ -43,9 +55,40 @@ def financial_review_payload(snapshot):
                        if isinstance(producer_lanes, dict) and isinstance(producer_lanes.get(a), dict)), None)
         fields = ('realised_week_gbp', 'realised_month_gbp',
                   'realised_all_time_gbp', 'unrealised_gbp', 'open_trades')
+        values = {k: None for k in fields}
+        status = 'awaiting_reconciliation'
+        if producer_verified and record is not None:
+            values = {k: record.get(k) for k in fields}
+            if all(values[k] is not None for k in fields):
+                status = 'available'
+        elif (
+            lane == 'xag_short' and
+            xag_short_net_gbp_verified and
+            isinstance(record, dict) and
+            record.get('reporting_status') == 'broker_verified_realised_only' and
+            all(record.get(k) is not None for k in
+                ('realised_week_gbp', 'realised_month_gbp', 'realised_all_time_gbp'))
+        ):
+            for field in ('realised_week_gbp', 'realised_month_gbp',
+                          'realised_all_time_gbp'):
+                values[field] = record[field]
+            # Open P&L and count come from a separate current OANDA-position
+            # proof. Do not infer either from the realised-cash audit.
+            metals_basket = ((metals_data.get('basket') or {})
+                             if isinstance(metals_data.get('basket'), dict) else {})
+            if (
+                metals_basket.get('live_positions_status') == 'BROKER_VERIFIED' and
+                metals_basket.get('live_xag_short_open_count') is not None and
+                metals_basket.get('live_xag_short_open_pnl_gbp') is not None
+            ):
+                values['open_trades'] = metals_basket['live_xag_short_open_count']
+                values['unrealised_gbp'] = metals_basket['live_xag_short_open_pnl_gbp']
+                status = 'available'
+            else:
+                status = 'broker_verified_realised_only'
         out['metals_live_lanes'][lane] = {
-            'reporting_status': 'available' if producer_verified and record is not None and all(record.get(k) is not None for k in fields) else 'awaiting_reconciliation',
-            **{k: record.get(k) if producer_verified and record else None for k in fields},
+            'reporting_status': status,
+            **values,
         }
     # Legacy Metals summary can be XAU-only. Never compare it with a
     # three-lane total or claim reconciliation from mismatched scopes.
