@@ -386,6 +386,29 @@ def fetch_source(key: str) -> Dict[str, Any]:
         # Preserve broker-account XAU proof without relabelling it as strategy P&L.
         xau_account_cash = report.get("xau_account_cash") or {}
         accounting = validated.setdefault("accounting", {})
+        # Lane accounting is an independent read-only producer contract. Keep it
+        # separate from aggregate cash so a partial XAG proof cannot relabel XAU.
+        try:
+            lane_report = fetch_metals_lane_accounting(base, headers)
+            lane_time = lane_report.get("time_utc")
+            lane_age = iso_age_seconds(lane_time)
+            lane_records = lane_report.get("live_lanes")
+            if lane_age is None or lane_age > STALE_AFTER_SECONDS:
+                raise ValueError("Metals lane accounting is stale or has no timestamp")
+            if not isinstance(lane_records, dict):
+                raise ValueError("Metals lane accounting has no lane records")
+            accounting["live_lane_accounting"] = {
+                "time_utc": lane_time,
+                "reconciled": lane_report.get("reconciled") is True,
+                "coverage_verified": lane_report.get("coverage_verified") is True,
+                "xag_short_net_gbp_verified": lane_report.get("xag_short_net_gbp_verified") is True,
+                "live_lanes": lane_records,
+            }
+        except Exception as exc:
+            accounting["live_lane_accounting"] = {
+                "status": "unavailable",
+                "error": f"{type(exc).__name__}: {exc}"[:160],
+            }
         if (xau_account_cash.get("ok") is True
                 and xau_account_cash.get("scope") == "OANDA_ACCOUNT_ALL_XAU_NOT_STRATEGY_OWNERSHIP"
                 and xau_account_cash.get("status") == "BROKER_ACCOUNT_VERIFIED_NOT_STRATEGY_ATTRIBUTED"):
